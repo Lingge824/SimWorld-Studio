@@ -205,22 +205,34 @@ def sample_pointnav_episode_navmesh(
                 f"Bounds [{bx_min},{by_min}]-[{bx_max},{by_max}] may be too tight."
             )
 
-    # Filter out positions in the outer 10% of the (remaining) bounding box.
-    xs = [p.x for p in positions]
-    ys = [p.y for p in positions]
-    x_min, x_max = min(xs), max(xs)
-    y_min, y_max = min(ys), max(ys)
-    margin_x = (x_max - x_min) * 0.10
-    margin_y = (y_max - y_min) * 0.10
-    positions = [
-        p for p in positions
-        if (x_min + margin_x <= p.x <= x_max - margin_x
-            and y_min + margin_y <= p.y <= y_max - margin_y)
-    ]
-    log.info(
-        "navmesh edge filter: %d -> %d positions (margin %.0fx%.0f cm)",
-        len(xs), len(positions), margin_x, margin_y,
-    )
+    # Filter out positions in the outer 10% of the remaining bounding box.
+    # However, when bounds are provided, the bounded candidate set can be very
+    # sparse. Applying another edge filter to only a handful of points often
+    # deletes almost everything, causing unnecessary global fallback. In that
+    # case, keep the bounded candidates and let geodesic/path constraints decide.
+    pre_edge_positions = list(positions)
+    if bounds is not None:
+        log.info(
+            "navmesh edge filter skipped for bounded sampling: %d positions remain",
+            len(positions),
+        )
+    else:
+        xs = [p.x for p in positions]
+        ys = [p.y for p in positions]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+        margin_x = (x_max - x_min) * 0.10
+        margin_y = (y_max - y_min) * 0.10
+        positions = [
+            p for p in positions
+            if (x_min + margin_x <= p.x <= x_max - margin_x
+                and y_min + margin_y <= p.y <= y_max - margin_y)
+        ]
+        log.info(
+            "navmesh edge filter: %d -> %d positions (margin %.0fx%.0f cm)",
+            len(xs), len(positions), margin_x, margin_y,
+        )
+
     if len(positions) < 2:
         raise RuntimeError(
             "After edge filtering, fewer than 2 positions remain. "

@@ -232,7 +232,11 @@ class OpenAICompatClient(LLMClient):
         # with enable_thinking=False, and the parser then sees no action
         # token at all (→ no_tool_call). Empirically epoch_010 had 30%
         # no_tool_call at 256.
-        text_max = max(max_tokens, 4096) if is_thinking else min(max_tokens, 512)
+        # Co-evolve rollout fix:
+        # Navigation only needs one action token. Do not let thinking-model
+        # text-action mode expand to thousands of tokens; that caused long
+        # per-step stalls/timeouts in live rollout.
+        text_max = min(max_tokens, 128)
 
         # Disable thinking by default for Qwen3 hybrid models — each
         # ghost just needs to emit an action name.  vLLM serving Qwen3
@@ -247,7 +251,7 @@ class OpenAICompatClient(LLMClient):
             messages=patched,
             max_tokens=text_max,
             temperature=temperature,
-            timeout=60,
+            timeout=25,
             extra_body=extra_body or None,
         )
         return self._parse_text_action(resp, tool_names)

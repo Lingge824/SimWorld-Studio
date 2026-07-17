@@ -476,7 +476,7 @@ def run_wave(
         # Phase 2: parallel LLM calls for all active agents (vLLM batches)
         def _call_llm(slot):
             try:
-                return slot, llm.chat(slot.history, nav_tool_schemas(), max_tokens=1024), None
+                return slot, llm.chat(slot.history, nav_tool_schemas(), max_tokens=128), None
             except Exception as exc:
                 return slot, None, exc
 

@@ -50,10 +50,38 @@ class CoEvolveContextManager:
             spl = r.get("spl", 0)
             diff = r.get("difficulty_score", 0)
             scene = r.get("scene_id", "?")
+            spec_diff = r.get("spec_difficulty", diff)
+            sampled_diff = r.get("sampled_avg_difficulty", None)
+            sampler = r.get("sampler_stats") or {}
+            bounded_attempts = int(sampler.get("bounded_attempts", 0) or 0)
+            bounded_successes = int(sampler.get("bounded_successes", 0) or 0)
+            fallback_without_bounds = int(sampler.get("fallback_without_bounds", 0) or 0)
+            episode_gen_failed = int(sampler.get("episode_gen_failed", 0) or 0)
+            generated = int(sampler.get("generated", r.get("n_episodes", 0)) or 0)
+
+            diff_text = f"spec_diff={float(spec_diff):.2f}"
+            if sampled_diff is not None:
+                gap = float(spec_diff) - float(sampled_diff)
+                diff_text += f" sampled_avg={float(sampled_diff):.2f} gap={gap:+.2f}"
+
+            dense_attempts = int(sampler.get("dense_bounded_attempts", 0) or 0)
+            dense_successes = int(sampler.get("dense_bounded_successes", 0) or 0)
+            expanded_attempts = int(sampler.get("expanded_bounds_attempts", 0) or 0)
+            expanded_successes = int(sampler.get("expanded_bounds_successes", 0) or 0)
+
+            sampler_text = (
+                f"sampler: bounded_success={bounded_successes}/{bounded_attempts}, "
+                f"dense_success={dense_successes}/{dense_attempts}, "
+                f"expanded_success={expanded_successes}/{expanded_attempts}, "
+                f"fallback_without_bounds={fallback_without_bounds}, "
+                f"generated={generated}, gen_failed={episode_gen_failed}"
+            )
+
             perf_lines.append(
                 f"Epoch {r.get('generation','?')}: SR={sr:.0%} SPL={spl:.3f} "
                 f"diff={diff:.1f} scene={scene} "
-                f"path={r.get('min_path_cm',0):.0f}cm"
+                f"path={r.get('min_path_cm',0):.0f}-{r.get('max_path_cm',0):.0f}cm; "
+                f"{diff_text}; {sampler_text}"
             )
 
         # Rolling / EMA SR — coding agent sees smoothed signal, not a single noisy datapoint.
@@ -106,14 +134,78 @@ class CoEvolveContextManager:
         else:
             rolling_summary = "(no data yet)"
 
-        # Failure analysis
+        # Diagnosis-level failure analysis for the coding agent.
         recent_eps = self._all_episode_results[-12:]
         failures = [e for e in recent_eps if e.get("SR", 0) == 0]
-        successes = [e for e in recent_eps if e.get("SR", 0) > 0]
-        fail_summary = f"{len(failures)}/{len(recent_eps)} recent episodes failed"
+        fail_lines = [f"{len(failures)}/{len(recent_eps)} recent episodes failed"]
+
+        if self.gen_results:
+            last = self.gen_results[-1]
+
+            decision = last.get("decision") or {}
+            task_result = last.get("task_result") or {}
+
+            if decision:
+                fail_lines.append(
+                    "Framework decision: "
+                    f"{decision.get('decision', 'unknown')} "
+                    f"reasons={decision.get('reasons', [])} "
+                    f"next_action={decision.get('next_action', 'unknown')}."
+                )
+
+            feedback_summary = task_result.get("feedback_summary")
+            if feedback_summary:
+                fail_lines.append(f"Task result summary: {feedback_summary}")
+
+            sampler = last.get("sampler_stats") or {}
+            if sampler:
+                fail_lines.append(
+                    "Sampler reliability: "
+                    f"bounded_success={int(sampler.get('bounded_successes', 0) or 0)}/"
+                    f"{int(sampler.get('bounded_attempts', 0) or 0)}, "
+                    f"fallback_without_bounds={int(sampler.get('fallback_without_bounds', 0) or 0)}, "
+                    f"dense_success={int(sampler.get('dense_bounded_successes', 0) or 0)}/"
+                    f"{int(sampler.get('dense_bounded_attempts', 0) or 0)}, "
+                    f"expanded_success={int(sampler.get('expanded_bounds_successes', 0) or 0)}/"
+                    f"{int(sampler.get('expanded_bounds_attempts', 0) or 0)}, "
+                    f"fallback_successes={int(sampler.get('fallback_successes', 0) or 0)}, "
+                    f"episode_gen_failed={int(sampler.get('episode_gen_failed', 0) or 0)}."
+                )
+
+            counts = last.get("failure_diagnosis_counts") or {}
+            if counts:
+                counts_text = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+                fail_lines.append(f"Failure diagnosis counts: {counts_text}.")
+
+            spec_diff = last.get("spec_difficulty", last.get("difficulty_score", 0))
+            sampled_diff = last.get("sampled_avg_difficulty", None)
+            if sampled_diff is not None:
+                gap = float(spec_diff) - float(sampled_diff)
+                fail_lines.append(
+                    f"Difficulty control: spec_difficulty={float(spec_diff):.2f}, "
+                    f"sampled_avg_difficulty={float(sampled_diff):.2f}, "
+                    f"spec_minus_sampled={gap:+.2f}."
+                )
+
         if failures:
             avg_steps = sum(e.get("steps", 0) for e in failures) / len(failures)
-            fail_summary += f" (avg {avg_steps:.0f} steps before failure)"
+            avg_path = sum(float(e.get("path_length_cm", 0) or 0) for e in failures) / len(failures)
+            fail_lines.append(
+                f"Failed episodes averaged {avg_steps:.0f} steps and {avg_path:.0f}cm walked."
+            )
+
+            # Episode-level examples, capped to keep prompt compact.
+            for e in failures[:5]:
+                fail_lines.append(
+                    f"- {e.get('episode_id', '?')}: diagnosis={e.get('failure_diagnosis', 'unknown')}, "
+                    f"sample={e.get('sampling_mode', 'unknown')}, "
+                    f"ended={e.get('ended_reason', 'unknown')}, "
+                    f"steps={e.get('steps', 0)}, "
+                    f"PLR={float(e.get('PLR', 0) or 0):.2f}, "
+                    f"path_walked={float(e.get('path_length_cm', 0) or 0):.0f}cm."
+                )
+
+        fail_summary = "\n".join(fail_lines)
 
         return {
             "strategies": "\n".join(f"  {i+1}. {s}" for i, s in enumerate(strategies)) if strategies else "(none)",

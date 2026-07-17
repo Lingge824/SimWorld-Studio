@@ -27,6 +27,8 @@ from .context_manager import CoEvolveContextManager
 from .difficulty import compute_coding_reward, measure_blocked_ratio, measure_float_penalty, score_task_difficulty
 from .scene_manager import SceneManager, SceneSpec
 from .teacher import DifficultyProposal, make_teacher
+from .task_result import build_task_result
+from .decision_policy import decide_task_result
 
 log = logging.getLogger(__name__)
 
@@ -315,6 +317,34 @@ else:
                     log.info("[NavMesh] %s", l.strip())
         except Exception as exc:
             log.warning("NavMesh build failed: %s", exc)
+
+    @staticmethod
+    def _diagnose_nav_episode(result: Dict[str, Any]) -> str:
+        """Coarse failure diagnosis for generator-facing feedback.
+
+        This is intentionally simple and artifact-based: it does not change
+        navigation behavior, only makes failures explicit for the next
+        generation's feedback path.
+        """
+        sr = float(result.get("SR", 0) or 0)
+        if sr > 0:
+            return "success"
+
+        ended = str(result.get("ended_reason", "") or "")
+        if ended and ended not in {"truncated", "max_steps"}:
+            return f"ended_by_{ended}"
+
+        path_len = float(result.get("path_length_cm", 0) or 0)
+        softspl = float(result.get("SoftSPL", 0) or 0)
+        plr = float(result.get("PLR", 0) or 0)
+
+        if path_len < 10:
+            return "no_movement_or_stuck_turning"
+        if softspl >= 0.5 or plr >= 0.8:
+            return "near_success_but_truncated"
+        if plr >= 0.1:
+            return "partial_progress_but_failed"
+        return "low_progress_truncated"
 
     # ------------------------------------------------------------------
     # Main loop
@@ -844,10 +874,29 @@ else:
             episodes = []
             episodes_data = []
             task_difficulties = []
+            sampler_stats = {
+                "requested": int(spec.n_episodes),
+                "generated": 0,
+                "navmesh_enabled": bool(use_navmesh),
+                "bounded_attempts": 0,
+                "bounded_successes": 0,
+                "fallback_without_bounds": 0,
+                "fallback_successes": 0,
+                "expanded_bounds_attempts": 0,
+                "expanded_bounds_successes": 0,
+                "dense_bounded_attempts": 0,
+                "dense_bounded_successes": 0,
+                "legacy_generated": 0,
+                "episode_gen_failed": 0,
+                "bounds": [float(x) for x in ep_bounds] if ep_bounds else None,
+            }
             for i in range(spec.n_episodes):
                 ep_seed = cfg.seed + epoch * 100 + i
                 try:
+                    sampling_mode = "unknown"
                     if use_navmesh:
+                        sampler_stats["bounded_attempts"] += 1
+                        sampling_mode = "bounded_navmesh"
                         try:
                             r = sample_pointnav_episode_navmesh(
                                 ucv, seed=ep_seed, idx=i,
@@ -857,23 +906,82 @@ else:
                                 build_navmesh=False, nav_interface=nav_interface,
                                 bounds=ep_bounds,
                             )
+                            sampler_stats["bounded_successes"] += 1
                         except Exception as bounded_exc:
-                            msg = str(bounded_exc)
-                            if "After bounds filtering" in msg or "bounds" in msg.lower():
-                                log.warning(
-                                    "Episode %d: bounds sampling failed (%s); retrying without bounds",
-                                    i, bounded_exc,
-                                )
+                            log.warning(
+                                "Episode %d: bounded sampling failed (%s); trying denser bounded sampling",
+                                i, bounded_exc,
+                            )
+
+                            try:
+                                sampler_stats["dense_bounded_attempts"] += 1
                                 r = sample_pointnav_episode_navmesh(
                                     ucv, seed=ep_seed, idx=i,
                                     min_geodesic_cm=spec.min_path_cm,
                                     max_geodesic_cm=spec.max_path_cm,
                                     max_steps=spec.max_steps,
                                     build_navmesh=False, nav_interface=nav_interface,
-                                    bounds=None,
+                                    bounds=ep_bounds,
+                                    sample_count=3000,
+                                    max_sampling_attempts=100,
                                 )
-                            else:
-                                raise
+                                sampler_stats["dense_bounded_successes"] += 1
+                                sampling_mode = "dense_bounded_navmesh"
+                            except Exception as dense_exc:
+                                log.warning(
+                                    "Episode %d: dense bounded sampling failed (%s); trying expanded bounds",
+                                    i, dense_exc,
+                                )
+
+                                try:
+                                    sampler_stats["expanded_bounds_attempts"] += 1
+                                    if ep_bounds:
+                                        bx_min, by_min, bx_max, by_max = ep_bounds
+                                        cx = (bx_min + bx_max) / 2.0
+                                        cy = (by_min + by_max) / 2.0
+                                        half_x = (bx_max - bx_min) / 2.0
+                                        half_y = (by_max - by_min) / 2.0
+                                        scale = 1.75
+                                        # Do NOT clamp to PLAY_HALF here. Generated scenes may live
+                                        # outside the nominal play-area half extent, e.g. y≈11250.
+                                        # Clamping can invert the box and produce invalid bounds.
+                                        expanded_bounds = (
+                                            cx - half_x * scale,
+                                            cy - half_y * scale,
+                                            cx + half_x * scale,
+                                            cy + half_y * scale,
+                                        )
+                                    else:
+                                        expanded_bounds = None
+
+                                    r = sample_pointnav_episode_navmesh(
+                                        ucv, seed=ep_seed, idx=i,
+                                        min_geodesic_cm=spec.min_path_cm,
+                                        max_geodesic_cm=spec.max_path_cm,
+                                        max_steps=spec.max_steps,
+                                        build_navmesh=False, nav_interface=nav_interface,
+                                        bounds=expanded_bounds,
+                                        sample_count=3000,
+                                        max_sampling_attempts=500,
+                                    )
+                                    sampler_stats["expanded_bounds_successes"] += 1
+                                    sampling_mode = "expanded_bounds_navmesh"
+                                except Exception as expanded_exc:
+                                    sampler_stats["fallback_without_bounds"] += 1
+                                    log.warning(
+                                        "Episode %d: expanded bounds sampling failed (%s); retrying without bounds",
+                                        i, expanded_exc,
+                                    )
+                                    r = sample_pointnav_episode_navmesh(
+                                        ucv, seed=ep_seed, idx=i,
+                                        min_geodesic_cm=spec.min_path_cm,
+                                        max_geodesic_cm=spec.max_path_cm,
+                                        max_steps=spec.max_steps,
+                                        build_navmesh=False, nav_interface=nav_interface,
+                                        bounds=None,
+                                    )
+                                    sampler_stats["fallback_successes"] += 1
+                                    sampling_mode = "global_fallback_navmesh"
                         ep = r["episode"]
                         geo = r["difficulty"]["distance_m"] * 100
                         eucl = math.sqrt(
@@ -883,6 +991,8 @@ else:
                         detour = r["difficulty"]["detour_ratio"]
                         heading_off = r["difficulty"].get("heading_offset_deg", 0)
                     else:
+                        sampler_stats["legacy_generated"] += 1
+                        sampling_mode = "legacy_euclidean"
                         dist = (spec.min_path_cm + spec.max_path_cm) / 2
                         ep = sample_pointnav_episode(
                             ucv, seed=ep_seed, idx=i,
@@ -913,14 +1023,18 @@ else:
                         "geodesic_cm": geo, "euclidean_cm": eucl,
                         "detour_ratio": detour,
                         "difficulty": task_diff,
+                        "sampling_mode": sampling_mode,
                     })
+                    sampler_stats["generated"] += 1
                     log.info("  Task %d: geo=%.0fcm detour=%.2f diff=%.1f/10",
                              i, geo, detour, task_diff["total"])
                 except Exception as exc:
+                    sampler_stats["episode_gen_failed"] += 1
                     log.warning("Episode %d gen failed: %s", i, exc)
 
-            avg_task_diff = (sum(d["total"] for d in task_difficulties) / len(task_difficulties)
-                            if task_difficulties else 0.0)
+            sampled_avg_task_diff = (sum(d["total"] for d in task_difficulties) / len(task_difficulties)
+                                     if task_difficulties else 0.0)
+            avg_task_diff = sampled_avg_task_diff
             # Use the SPEC-based predicted difficulty (deterministic from
             # coding agent's path_cm + n_objects) as the official score, so
             # the curriculum reflects the agent's deliberate choice rather
@@ -930,7 +1044,7 @@ else:
             spec_difficulty = _predict_diff(spec, blocked_ratio)
             log.info(
                 "Difficulty: spec_based=%.2f (deterministic) vs sampled_avg=%.2f",
-                spec_difficulty, avg_task_diff,
+                spec_difficulty, sampled_avg_task_diff,
             )
             avg_task_diff = spec_difficulty
             coding_agent._current_difficulty = avg_task_diff
@@ -978,6 +1092,17 @@ else:
             epoch_dir = self.output_dir / f"epoch_{epoch:03d}"
             epoch_dir.mkdir(parents=True, exist_ok=True)
 
+            episode_sampling_meta = {
+                d["episode_id"]: {
+                    "sampling_mode": d.get("sampling_mode"),
+                    "difficulty": d.get("difficulty"),
+                    "geodesic_cm": d.get("geodesic_cm"),
+                    "euclidean_cm": d.get("euclidean_cm"),
+                    "detour_ratio": d.get("detour_ratio"),
+                }
+                for d in episodes_data
+            }
+
             wave_size = max(1, getattr(cfg, "wave_size", 10))
             wave_results: List[Dict[str, Any]] = []
             all_trajectories: List[List[str]] = []
@@ -1012,12 +1137,16 @@ else:
                     # Mark all episodes in the wave as failures so downstream
                     # SR / coding-reward computation still has data points.
                     for ep in wave_eps:
-                        wave_results.append({
+                        fail_rec = {
                             "episode_id": ep.episode_id,
-                            "SR": 0, "SPL": 0, "steps": 0,
+                            "SR": 0, "SPL": 0, "SoftSPL": 0, "PLR": 0,
+                            "steps": 0,
                             "path_length_cm": 0.0,
                             "ended_reason": "wave_exception",
-                        })
+                            "sampling_mode": episode_sampling_meta.get(ep.episode_id, {}).get("sampling_mode"),
+                        }
+                        fail_rec["failure_diagnosis"] = self._diagnose_nav_episode(fail_rec)
+                        wave_results.append(fail_rec)
                     try:
                         ucv.hard_reconnect()
                     except Exception:
@@ -1025,18 +1154,30 @@ else:
                     continue
 
                 for s in summaries:
-                    wave_results.append({
-                        "episode_id": s["episode_id"],
+                    ep_id = s["episode_id"]
+                    meta = episode_sampling_meta.get(ep_id, {})
+                    rec = {
+                        "episode_id": ep_id,
                         "SR": float(s.get("SR", 0) or 0),
                         "SPL": float(s.get("SPL", 0) or 0),
+                        "SoftSPL": float(s.get("SoftSPL", 0) or 0),
+                        "PLR": float(s.get("PLR", 0) or 0),
                         "steps": int(s.get("steps", 0) or 0),
                         "path_length_cm": float(s.get("path_length_cm", 0) or 0),
                         "ended_reason": s.get("ended_reason", "max_steps"),
-                    })
-                    log.info("  ep %s: SR=%.0f SPL=%.3f steps=%d %s",
-                             s["episode_id"], s.get("SR", 0),
-                             s.get("SPL", 0), s.get("steps", 0),
-                             s.get("ended_reason", ""))
+                        "sampling_mode": meta.get("sampling_mode"),
+                        "task_difficulty": meta.get("difficulty"),
+                        "geodesic_cm": meta.get("geodesic_cm"),
+                        "euclidean_cm": meta.get("euclidean_cm"),
+                        "detour_ratio": meta.get("detour_ratio"),
+                    }
+                    rec["failure_diagnosis"] = self._diagnose_nav_episode(rec)
+                    wave_results.append(rec)
+                    log.info("  ep %s: SR=%.0f SPL=%.3f SoftSPL=%.3f PLR=%.3f steps=%d %s diag=%s sample=%s",
+                             ep_id, rec.get("SR", 0), rec.get("SPL", 0),
+                             rec.get("SoftSPL", 0), rec.get("PLR", 0),
+                             rec.get("steps", 0), rec.get("ended_reason", ""),
+                             rec.get("failure_diagnosis"), rec.get("sampling_mode"))
                 all_trajectories.append([])  # per-step trajectories live in epoch_dir/ep_*
 
             # ── Phase 7: Aggregate + save ──
@@ -1045,6 +1186,12 @@ else:
             sr = n_success / n if n else 0
             spl = sum(r.get("SPL", 0) for r in wave_results) / n if n else 0
             avg_steps = sum(r.get("steps", 0) for r in wave_results) / n if n else 0
+            failure_diagnosis_counts: Dict[str, int] = {}
+            for r in wave_results:
+                key = str(r.get("failure_diagnosis") or "unknown")
+                failure_diagnosis_counts[key] = failure_diagnosis_counts.get(key, 0) + 1
+            log.info("Failure diagnosis counts: %s", failure_diagnosis_counts)
+            log.info("Sampler stats: %s", sampler_stats)
             # Measure float penalty in PIE — check if objects are grounded.
             float_penalty = 0.0
             spawned = scene_mgr.get_scene_objects()
@@ -1060,20 +1207,10 @@ else:
                 float_penalty=float_penalty,
             )
 
-            # ── Update curriculum teacher with this epoch's outcome ──
-            try:
-                teacher.update(
-                    target=proposal.target,
-                    observed_difficulty=avg_task_diff,
-                    sr_per_episode=[float(r.get("SR", 0) or 0) for r in wave_results],
-                )
-                teacher.save(teacher_state_path)
-            except Exception as t_exc:
-                log.warning("Teacher update/save failed: %s", t_exc)
-
-            coding_mem.record(epoch, spec, sr, avg_task_diff)
-            coding_mem.maybe_reflect(epoch)
-
+            # ── Build standardized result BEFORE any learning update ──
+            # The keep / revise / reject decision must gate teacher and memory
+            # updates. Otherwise invalid rollout evidence can still contaminate
+            # the next generation.
             nav_strategies = nav_memory.query("", k=10) if hasattr(nav_memory, 'query') else []
 
             gen_record = {
@@ -1081,7 +1218,11 @@ else:
                 "sr": sr, "spl": spl, "avg_steps": avg_steps,
                 "n_episodes": n, "n_success": n_success,
                 "difficulty_score": avg_task_diff,
+                "spec_difficulty": spec_difficulty,
+                "sampled_avg_difficulty": sampled_avg_task_diff,
                 "task_difficulties": task_difficulties,
+                "sampler_stats": sampler_stats,
+                "failure_diagnosis_counts": failure_diagnosis_counts,
                 "blocked_ratio": blocked_ratio,
                 "coding_reward": coding_reward,
                 "scene_id": spec.scene_id,
@@ -1101,6 +1242,62 @@ else:
                 "predicted_difficulty": float(getattr(spec, "_predicted_difficulty", -1.0)),
                 "in_band": bool(in_band),
             }
+
+            task_result = build_task_result(gen_record)
+            decision = decide_task_result(task_result)
+            decision_name = str(decision.get("decision", "unknown"))
+
+            teacher_updated = False
+            coding_memory_updated = False
+            update_policy = {
+                "schema_version": "update_policy.v0.1",
+                "decision": decision_name,
+                "teacher_update": False,
+                "coding_memory_update": False,
+                "reason": "only keep decisions are used as clean reward evidence in v0.1",
+            }
+
+            # ── Gate curriculum teacher + coding memory by decision ──
+            if decision_name == "keep":
+                try:
+                    teacher.update(
+                        target=proposal.target,
+                        observed_difficulty=avg_task_diff,
+                        sr_per_episode=[float(r.get("SR", 0) or 0) for r in wave_results],
+                    )
+                    teacher.save(teacher_state_path)
+                    teacher_updated = True
+                except Exception as t_exc:
+                    log.warning("Teacher update/save failed: %s", t_exc)
+
+                coding_mem.record(epoch, spec, sr, avg_task_diff)
+                coding_mem.maybe_reflect(epoch)
+                coding_memory_updated = True
+
+                update_policy.update({
+                    "teacher_update": teacher_updated,
+                    "coding_memory_update": coding_memory_updated,
+                    "reason": "decision=keep: evidence treated as valid reward signal",
+                })
+            else:
+                log.info(
+                    "Decision gate: skipping teacher/coding-memory reward update "
+                    "for epoch=%d decision=%s reasons=%s",
+                    epoch, decision_name, decision.get("reasons", []),
+                )
+                update_policy.update({
+                    "reason": (
+                        "decision is not keep; preserve diagnosis in feedback path "
+                        "but do not use this rollout as reward evidence"
+                    ),
+                })
+
+            # Refresh memory snapshot after optional update.
+            gen_record["coding_principles"] = list(coding_mem.principles)
+            gen_record["task_result"] = task_result
+            gen_record["decision"] = decision
+            gen_record["update_policy"] = update_policy
+
             self.gen_results.append(gen_record)
             self.ctx.add_generation(gen_record)
 
